@@ -1,26 +1,44 @@
 """
-NSE terminal: Streamlit front end
-=================================
-Four views on top of nse_analysis_api.py: stock analysis, backtest, screener, risk.
+NSE terminal: Streamlit front end (trading-app style)
+=====================================================
+Layout inspired by broker apps: a market strip on top, a watchlist on the left,
+and a price chart with plain-language signal cards on the right.
 
 It imports the analysis functions directly, so no separate API server is needed.
-That is what lets Streamlit Community Cloud host the whole app for free:
+That is what lets Streamlit Community Cloud host the app for free:
 
     1. Push this repo to GitHub (streamlit_app.py, nse_analysis_api.py, requirements.txt).
-    2. Go to share.streamlit.io, click "Create app", pick the repo and branch.
-    3. Set the main file path to streamlit_app.py and click Deploy.
+    2. On share.streamlit.io, create an app from the repo and set the main file to streamlit_app.py.
+
+Your watchlist and selected stock are saved in the page address (the URL), so
+bookmarking the page keeps them.
 
 Run it locally with:   streamlit run streamlit_app.py
 """
+
+import html
+import re
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from fastapi import HTTPException
+from plotly.subplots import make_subplots
 
 import nse_analysis_api as nse
 
-st.set_page_config(page_title="NSE terminal", layout="wide")
+st.set_page_config(page_title="NSE terminal", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
+
+GAIN, LOSS, ACCENT, MUTED, LINE = "#00A878", "#E5484D", "#387ED1", "#6B7683", "#E6E9ED"
+IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving, so a fixed offset is exact
+
+DEFAULT_WATCHLIST = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "ITC"]
+INDEX_TICKERS = {"NIFTY 50": "^NSEI", "SENSEX": "^BSESN", "BANK NIFTY": "^NSEBANK"}
+RANGES = {"1M": 21, "3M": 63, "6M": 126, "1Y": 252, "2Y": 504}
+SECTIONS = ["Technicals", "Fundamentals", "Risk", "Backtest"]
+MAX_WATCHLIST = 25
+SYMBOL_RE = re.compile(r"^[A-Z0-9&.\-]{1,20}$")
 
 STRATEGY_LABELS = {
     "ma_cross": "Moving average crossover",
@@ -38,27 +56,75 @@ SORT_LABELS = {
     "return_3m_pct": "3-month return",
     "current_price": "Price",
 }
-FUNDAMENTAL_LABELS = {
-    "yoy_earnings_growth_pct": "Earnings growth, year on year (%)",
-    "yoy_revenue_growth_pct": "Revenue growth, year on year (%)",
-    "operating_margin_pct": "Operating margin (%)",
-    "net_margin_pct": "Net margin (%)",
-    "roe_pct": "Return on equity (%)",
-    "debt_to_equity": "Debt to equity",
-    "market_cap_cr": "Market cap (₹ crore)",
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+.stApp, .stMarkdown, .stButton button, input, textarea, [data-baseweb="select"] {
+    font-family: 'Inter', -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
+footer, #MainMenu {visibility: hidden;}
+header[data-testid="stHeader"] {background: transparent;}
+.block-container {padding-top: 2.6rem; padding-bottom: 3rem; max-width: 1400px;}
+
+.topbar {display:flex; align-items:center; gap:28px; padding:10px 16px; border:1px solid __LINE__;
+         border-radius:10px; background:#fff; margin-bottom:10px; flex-wrap:wrap;}
+.brand {font-weight:700; font-size:18px; letter-spacing:-0.01em; color:#1B2430;}
+.brand span {color:__ACCENT__; font-weight:600;}
+.indices {display:flex; gap:24px; flex:1; flex-wrap:wrap;}
+.idx {display:flex; gap:8px; align-items:baseline; font-size:13px;}
+.idx-name {color:__MUTED__; font-weight:500;}
+.idx-val {font-weight:600; font-variant-numeric:tabular-nums; color:#1B2430;}
+.up {color:__GAIN__;} .down {color:__LOSS__;} .flat {color:__MUTED__;}
+.chg {font-weight:600; font-variant-numeric:tabular-nums;}
+.mkt {font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; border:1px solid __LINE__;
+      color:__MUTED__; display:flex; align-items:center; gap:6px; white-space:nowrap;}
+.mkt .dot {width:7px; height:7px; border-radius:50%; background:__MUTED__;}
+.mkt.open {color:#007A5A; border-color:#BFEBDD; background:#F1FBF7;}
+.mkt.open .dot {background:__GAIN__;}
+
+.panel-title {font-size:13px; font-weight:600; color:__MUTED__; text-transform:uppercase;
+              letter-spacing:.06em; margin:2px 0 6px;}
+.stock-head .sym {font-size:27px; font-weight:700; letter-spacing:-0.02em; color:#1B2430;}
+.stock-head .exch {font-size:11px; font-weight:600; color:__MUTED__; border:1px solid __LINE__;
+                   border-radius:4px; padding:1px 6px; margin-left:8px; vertical-align:middle;}
+.stock-head .px {font-size:31px; font-weight:600; font-variant-numeric:tabular-nums; margin-top:2px; color:#1B2430;}
+.stock-head .px .chg {font-size:16px; margin-left:10px;}
+.stock-head .sub {font-size:12px; color:__MUTED__; margin-top:2px;}
+
+.kpis {display:grid; grid-template-columns:repeat(auto-fit,minmax(112px,1fr)); gap:10px; margin:12px 0 8px;}
+.kpi {border:1px solid __LINE__; border-radius:8px; padding:8px 12px; background:#fff;}
+.kpi .l {font-size:11px; color:__MUTED__; font-weight:500; text-transform:uppercase; letter-spacing:.04em;}
+.kpi .v {font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; margin-top:2px; color:#1B2430;}
+
+.card {border:1px solid __LINE__; border-radius:10px; padding:14px 16px; background:#fff; margin-bottom:12px; min-height:128px;}
+.card .t {font-size:12px; color:__MUTED__; font-weight:500;}
+.card .n {font-size:22px; font-weight:600; margin:4px 0 6px; font-variant-numeric:tabular-nums; color:#1B2430;}
+.card .d {font-size:12px; color:__MUTED__; margin-top:8px; line-height:1.45;}
+.pill {display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:999px;}
+.pill.up {background:#E6F7F1; color:#007A5A;} .pill.down {background:#FDECEC; color:#C23136;}
+.pill.warn {background:#FFF4E0; color:#A66300;} .pill.neutral {background:#EEF1F4; color:#4B5563;}
+.summary {font-size:14px; margin:4px 0 12px; color:#1B2430;}
+.note {font-size:12px; color:__MUTED__;}
+.banner {border-radius:8px; padding:9px 13px; font-size:13px; margin:0 0 12px;}
+.banner.warn {background:#FFF4E0; color:#7A4B00; border:1px solid #F5D9A8;}
+.stButton > button {border-radius:8px; font-weight:600;}
+</style>
+"""
+for _k, _v in {"__LINE__": LINE, "__ACCENT__": ACCENT, "__MUTED__": MUTED, "__GAIN__": GAIN, "__LOSS__": LOSS}.items():
+    CSS = CSS.replace(_k, _v)
 
 
-# ── cached wrappers: one Yahoo download serves every click for 15 minutes ──
+# ── cached wrappers: one Yahoo download serves many clicks ─────────────────
+
+@st.cache_data(ttl=120, show_spinner=False)
+def run_quotes(tickers):
+    return nse.compute_quotes(list(tickers))
+
 
 @st.cache_data(ttl=900, show_spinner=False)
 def run_analysis(symbol):
     return nse.analyze_stock(symbol)
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def run_chart(symbol, months):
-    return nse.chart_data(symbol, months)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -78,15 +144,22 @@ def run_risk(symbol, years):
 
 
 def call(fn, *args):
-    """Run a cached function and return (data, error_message)."""
+    """Run a function and return (data, friendly_error). Never lets an exception reach the screen."""
     try:
         return fn(*args), None
     except HTTPException as e:
         return None, str(e.detail)
-    except (nse.DataNotFound, nse.AnalysisInputError) as e:
+    except (nse.DataNotFound, nse.AnalysisInputError, nse.DataUnavailable) as e:
         return None, str(e)
     except Exception as e:
-        return None, f"Something went wrong while loading data: {e}. Yahoo Finance may be busy; try again in a minute."
+        return None, ("Something went wrong while loading data. Yahoo Finance may be busy, "
+                      f"so try Refresh in a minute. (Details: {e})")
+
+
+# ── small helpers ─────────────────────────────────────────────────────────
+
+def esc(x):
+    return html.escape(str(x))
 
 
 def fmt(value, suffix="", digits=2):
@@ -97,52 +170,396 @@ def fmt(value, suffix="", digits=2):
     return f"{value}{suffix}"
 
 
-# ── view 1: stock analysis ────────────────────────────────────────────────
+def indian(n):
+    """12345678 -> 1,23,45,678"""
+    return nse._inr(n).replace("₹", "")
 
-def show_analysis(symbol):
+
+def cls_for(x):
+    return "up" if x and x > 0 else "down" if x and x < 0 else "flat"
+
+
+def normalize_symbol(raw):
+    s = (raw or "").upper().strip()
+    if s.endswith(".NS"):
+        s = s[:-3]
+    return s if SYMBOL_RE.match(s) else None
+
+
+def market_status():
+    now = datetime.now(IST)
+    minutes = now.hour * 60 + now.minute
+    is_open = now.weekday() < 5 and 9 * 60 + 15 <= minutes < 15 * 60 + 30
+    return is_open, now
+
+
+def pill(text, kind):
+    return f"<span class='pill {kind}'>{esc(text)}</span>"
+
+
+def card(title, number, pill_html, description):
+    return (f"<div class='card'><div class='t'>{esc(title)}</div><div class='n'>{esc(number)}</div>"
+            f"{pill_html}<div class='d'>{esc(description)}</div></div>")
+
+
+def color_change(v):
+    if isinstance(v, (int, float)) and not pd.isna(v):
+        return f"color: {GAIN}" if v > 0 else f"color: {LOSS}" if v < 0 else ""
+    return ""
+
+
+def style_changes(df, cols, formats):
+    styler = df.style.format(formats, na_rep="n/a")
+    apply_map = getattr(styler, "map", None) or styler.applymap
+    return apply_map(color_change, subset=cols)
+
+
+# ── state, saved in the page address so a bookmark keeps it ──────────────
+
+def init_state():
+    qp = st.query_params
+    if "watchlist" not in st.session_state:
+        saved = [normalize_symbol(x) for x in (qp.get("w", "") or "").split(",")]
+        wl = list(dict.fromkeys(s for s in saved if s))[:MAX_WATCHLIST]
+        st.session_state.watchlist = wl or DEFAULT_WATCHLIST.copy()
+    if "symbol" not in st.session_state:
+        st.session_state.symbol = normalize_symbol(qp.get("s", "")) or st.session_state.watchlist[0]
+    st.session_state.setdefault("wl_version", 0)
+    st.session_state.setdefault("last_table_sel", None)
+    st.session_state.setdefault("nav", "Watchlist")
+    st.session_state.setdefault("section", "Technicals")
+    st.session_state.setdefault("range", "6M")
+    st.session_state.setdefault("ctype", "Line")
+    st.session_state.setdefault("search_error", None)
+
+
+def sync_url():
+    st.query_params["s"] = st.session_state.symbol
+    st.query_params["w"] = ",".join(st.session_state.watchlist)
+
+
+def _on_search():
+    raw = st.session_state.get("search_box", "")
+    sym = normalize_symbol(raw)
+    if sym:
+        st.session_state.symbol = sym
+        st.session_state.search_error = None
+    elif raw.strip():
+        st.session_state.search_error = f"'{html.escape(raw.strip()[:20])}' does not look like an NSE symbol. Try TCS or HDFCBANK."
+    st.session_state.search_box = ""
+
+
+def _toggle_watch(sym):
+    wl = st.session_state.watchlist
+    if sym in wl:
+        wl.remove(sym)
+    elif len(wl) < MAX_WATCHLIST:
+        wl.append(sym)
+    st.session_state.wl_version += 1
+    st.session_state.last_table_sel = None
+
+
+def _save_watchlist(key):
+    parsed = [normalize_symbol(x) for x in re.split(r"[,\s]+", st.session_state.get(key, ""))]
+    st.session_state.watchlist = list(dict.fromkeys(s for s in parsed if s))[:MAX_WATCHLIST]
+    st.session_state.wl_version += 1
+    st.session_state.last_table_sel = None
+
+
+def _refresh():
+    nse.expire_cache()
+    st.cache_data.clear()
+    st.session_state.pop("saw_stale", None)
+
+
+def _open_stock(sym):
+    st.session_state.symbol = sym
+    st.session_state.nav = "Watchlist"
+
+
+# ── top bar ───────────────────────────────────────────────────────────────
+
+def render_topbar():
+    is_open, now = market_status()
+    quotes, _ = call(run_quotes, tuple(INDEX_TICKERS.values()))
+    chips = ""
+    for name, q in zip(INDEX_TICKERS, quotes or []):
+        if q["ok"]:
+            chips += (f"<div class='idx'><span class='idx-name'>{name}</span>"
+                      f"<span class='idx-val'>{q['price']:,.2f}</span>"
+                      f"<span class='chg {cls_for(q['change_pct'])}'>{q['change_pct']:+.2f}%</span></div>")
+    if not chips:
+        chips = "<span class='note'>Index levels are not available right now.</span>"
+    status = "Market open" if is_open else "Market closed"
+    st.markdown(
+        f"<div class='topbar'><div class='brand'>NSE <span>terminal</span></div>"
+        f"<div class='indices'>{chips}</div>"
+        f"<div class='mkt {'open' if is_open else ''}'><span class='dot'></span>{status} · {now.strftime('%d %b, %H:%M')} IST</div></div>",
+        unsafe_allow_html=True)
+
+
+# ── watchlist panel ───────────────────────────────────────────────────────
+
+def watchlist_panel():
+    wl = st.session_state.watchlist
+    st.markdown("<div class='panel-title'>Watchlist</div>", unsafe_allow_html=True)
+    st.text_input("Search", key="search_box", placeholder="Search a symbol, e.g. TCS",
+                  label_visibility="collapsed", on_change=_on_search)
+    if st.session_state.search_error:
+        st.caption(st.session_state.search_error)
+
+    if not wl:
+        st.info("Your watchlist is empty. Search for a stock above, then press Add to watchlist.")
+    else:
+        quotes, err = call(run_quotes, tuple(wl))
+        if err:
+            st.error(err)
+        else:
+            rows = [{"Symbol": q["symbol"], "Price": q.get("price"), "Change %": q.get("change_pct")} for q in quotes]
+            df = pd.DataFrame(rows)
+            event = st.dataframe(
+                style_changes(df, ["Change %"], {"Price": "{:,.2f}", "Change %": "{:+.2f}%"}),
+                hide_index=True, on_select="rerun", selection_mode="single-row",
+                key=f"wl_table_{st.session_state.wl_version}", height=min(40 + 35 * len(df), 420))
+            picked = list(event.selection.rows)
+            sel_sym = df.iloc[picked[0]]["Symbol"] if picked else None
+            if sel_sym and sel_sym != st.session_state.last_table_sel:
+                st.session_state.symbol = sel_sym
+            st.session_state.last_table_sel = sel_sym
+            failed = [q["symbol"] for q in quotes if not q["ok"]]
+            if failed:
+                st.caption("No price found for: " + ", ".join(failed) + ". Check the spelling.")
+
+    with st.expander("Edit watchlist"):
+        key = f"wl_edit_{st.session_state.wl_version}"
+        st.text_area("Symbols, separated by commas", value=", ".join(wl), key=key, height=90)
+        st.button("Save watchlist", on_click=_save_watchlist, args=(key,))
+        st.caption("Bookmark this page to keep your watchlist. It is saved in the page address.")
+
+
+# ── stock panel ───────────────────────────────────────────────────────────
+
+def build_chart(hist, n, kind, show_ma):
+    close = hist["Close"]
+    view = hist.tail(n)
+    went_up = view["Close"].iloc[-1] >= view["Close"].iloc[0]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.03)
+    if kind == "Candles":
+        fig.add_trace(go.Candlestick(x=view.index, open=view["Open"], high=view["High"], low=view["Low"],
+                                     close=view["Close"], increasing_line_color=GAIN, decreasing_line_color=LOSS,
+                                     name="Price"), row=1, col=1)
+    else:
+        fig.add_trace(go.Scatter(x=view.index, y=view["Close"], mode="lines", name="Price",
+                                 line=dict(color=GAIN if went_up else LOSS, width=2.2)), row=1, col=1)
+    if show_ma:
+        for window, color in ((50, "#F5A623"), (200, ACCENT)):
+            ma = close.rolling(window).mean().loc[view.index]
+            fig.add_trace(go.Scatter(x=view.index, y=ma, mode="lines", name=f"{window}-day average",
+                                     line=dict(color=color, width=1.4)), row=1, col=1)
+    if "Volume" in view.columns:
+        colors = [GAIN if c >= o else LOSS for c, o in zip(view["Close"], view["Open"])]
+        fig.add_trace(go.Bar(x=view.index, y=view["Volume"], marker_color=colors, opacity=0.45,
+                             name="Volume", showlegend=False), row=2, col=1)
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], showgrid=False, rangeslider_visible=False)
+    fig.update_yaxes(gridcolor="#F0F2F5", row=1, col=1, tickprefix="₹")
+    fig.update_yaxes(showgrid=False, row=2, col=1, showticklabels=False)
+    fig.update_layout(height=450, margin=dict(l=0, r=0, t=8, b=0), plot_bgcolor="#FFFFFF", paper_bgcolor="#FFFFFF",
+                      hovermode="x unified", legend=dict(orientation="h", y=1.07, x=0), font=dict(color="#1B2430"))
+    return fig
+
+
+def stock_panel(symbol):
+    hist, err = call(nse.get_history, nse._to_ticker(symbol), "2y")
+    if err:
+        st.error(err)
+        st.button("Try again", on_click=_refresh, key="retry_stock")
+        return
+    if hist is None or len(hist) < 2:
+        st.error(f"No price data found for {symbol}. Check the spelling, or search for another stock.")
+        return
+
+    last, prev = hist.iloc[-1], hist.iloc[-2]
+    price, prev_close = float(last["Close"]), float(prev["Close"])
+    change, change_pct = price - prev_close, (price / prev_close - 1) * 100
+    c = cls_for(change)
+    arrow = "▲" if change > 0 else "▼" if change < 0 else "–"
+    in_wl = symbol in st.session_state.watchlist
+
+    left, right = st.columns([4, 1.4])
+    left.markdown(
+        f"<div class='stock-head'><div class='sym'>{esc(symbol)}<span class='exch'>NSE</span></div>"
+        f"<div class='px'>₹{price:,.2f}<span class='chg {c}'>{arrow} {abs(change):,.2f} ({change_pct:+.2f}%)</span></div>"
+        f"<div class='sub'>Price as of {hist.index[-1].strftime('%d %b %Y')} · from Yahoo Finance, may be delayed</div></div>",
+        unsafe_allow_html=True)
+    right.button("★ In watchlist" if in_wl else "☆ Add to watchlist", key="star", on_click=_toggle_watch, args=(symbol,))
+
+    year = hist.tail(252)
+    kpis = [("Open", f"₹{last['Open']:,.2f}"), ("High", f"₹{last['High']:,.2f}"), ("Low", f"₹{last['Low']:,.2f}"),
+            ("Prev. close", f"₹{prev_close:,.2f}"),
+            ("Volume", indian(last["Volume"]) if pd.notna(last.get("Volume")) else "n/a"),
+            ("52-week high", f"₹{year['High'].max():,.2f}"), ("52-week low", f"₹{year['Low'].min():,.2f}")]
+    st.markdown("<div class='kpis'>" + "".join(
+        f"<div class='kpi'><div class='l'>{l}</div><div class='v'>{v}</div></div>" for l, v in kpis) + "</div>",
+        unsafe_allow_html=True)
+
+    c1, c2, c3 = st.columns([3, 2, 2])
+    rng = c1.segmented_control("Range", list(RANGES), key="range", label_visibility="collapsed") or "6M"
+    kind = c2.segmented_control("Chart type", ["Line", "Candles"], key="ctype", label_visibility="collapsed") or "Line"
+    show_ma = c3.toggle("Moving averages", value=False, key="show_ma")
+    st.plotly_chart(build_chart(hist, RANGES[rng], kind, show_ma),
+                    config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d", "autoScale2d"]})
+
+    section = st.segmented_control("Section", SECTIONS, key="section", label_visibility="collapsed") or "Technicals"
+    if section == "Technicals":
+        show_technicals(symbol)
+    elif section == "Fundamentals":
+        show_fundamentals(symbol)
+    elif section == "Risk":
+        show_risk(symbol)
+    else:
+        show_backtest(symbol)
+
+
+# ── sections ──────────────────────────────────────────────────────────────
+
+def read_rsi(v):
+    if v is None:
+        return "n/a", "neutral"
+    return ("Overbought", "warn") if v >= 70 else ("Oversold", "warn") if v <= 30 else ("Neutral", "neutral")
+
+
+def show_technicals(symbol):
     data, err = call(run_analysis, symbol)
     if err:
         st.error(err)
         return
     if data["corporate_action_flag"]:
-        st.warning(data["corporate_action_note"])
+        st.markdown(f"<div class='banner warn'>{esc(data['corporate_action_note'])}</div>", unsafe_allow_html=True)
+    t = data["technical"]
 
-    t, f = data["technical"], data["fundamentals"]
-    row1 = st.columns(4)
-    row1[0].metric("Price (₹)", fmt(t["current_price"]))
-    row1[1].metric("RSI (14)", fmt(t["rsi_14"]))
-    row1[2].metric("Long-term trend", (t["ma_trend"] or "n/a").capitalize(), help="Bullish when the 50-day average is above the 200-day average.")
-    row1[3].metric("Trend strength (ADX)", fmt(t["adx_14"]), help="Above about 25 suggests a strong trend, in either direction.")
-    row2 = st.columns(4)
-    row2[0].metric("Price vs 52-week high", fmt(t["pct_of_52w_high"], "%"))
-    row2[1].metric("MACD histogram", fmt(t["macd_histogram"]))
-    row2[2].metric("Bollinger %B", fmt(t["bollinger_percent_b"], digits=3), help="Below 0 is under the lower band; above 1 is over the upper band.")
-    row2[3].metric("Market cap (₹ crore)", fmt(f.get("market_cap_cr"), digits=0))
+    rsi_text, rsi_kind = read_rsi(t["rsi_14"])
+    trend = t["ma_trend"]
+    adx = t["adx_14"]
+    macd = t["macd_histogram"]
+    pb = t["bollinger_percent_b"]
+    near = t["pct_of_52w_high"]
+    items = [
+        ("RSI (14)", fmt(t["rsi_14"]), rsi_text, rsi_kind,
+         "A 0 to 100 score of how fast the price moved lately. Above 70 can mean it ran up too fast; below 30, that it fell too fast."),
+        ("Long-term trend", (trend or "n/a").capitalize(), (trend or "n/a").capitalize(),
+         "up" if trend == "bullish" else "down" if trend == "bearish" else "neutral",
+         "Bullish when the 50-day average price is above the 200-day average."),
+        ("Trend strength (ADX)", fmt(adx), "Strong trend" if adx is not None and adx >= 25 else "Weak trend",
+         "up" if adx is not None and adx >= 25 else "neutral",
+         "Above about 25 means the stock is moving firmly in one direction, up or down."),
+        ("Momentum (MACD histogram)", fmt(macd), "Momentum up" if macd is not None and macd > 0 else "Momentum down",
+         "up" if macd is not None and macd > 0 else "down",
+         "Above zero means buying pressure is currently stronger than selling pressure."),
+        ("Bollinger %B", fmt(pb, digits=2),
+         "Above upper band" if pb is not None and pb > 1 else "Below lower band" if pb is not None and pb < 0 else "Inside bands",
+         "warn" if pb is not None and (pb > 1 or pb < 0) else "neutral",
+         "Shows where the price sits within its usual range. Outside the bands is unusual."),
+        ("Closeness to 52-week high", fmt(near, "%", 1),
+         "Near the high" if near is not None and near >= 90 else "Well below the high" if near is not None and near < 70 else "In between",
+         "up" if near is not None and near >= 90 else "down" if near is not None and near < 70 else "neutral",
+         "At 90%, a stock that peaked at ₹100 now trades at ₹90."),
+    ]
+    counts = {"up": 0, "down": 0, "warn": 0, "neutral": 0}
+    for _, _, _, kind, _ in items:
+        counts[kind] += 1
+    st.markdown(
+        f"<div class='summary'><b>Signal summary:</b> {pill(str(counts['up']) + ' positive', 'up')} "
+        f"{pill(str(counts['down']) + ' negative', 'down')} {pill(str(counts['warn'] + counts['neutral']) + ' neutral or caution', 'neutral')}</div>",
+        unsafe_allow_html=True)
+    for row in (items[:3], items[3:]):
+        cols = st.columns(3)
+        for col, (title, number, text, kind, desc) in zip(cols, row):
+            col.markdown(card(title, number, pill(text, kind), desc), unsafe_allow_html=True)
+    st.caption("A plain-language reading of standard indicators. It is not a recommendation to buy or sell.")
 
-    months = st.slider("Chart history (months)", 3, 24, 6)
-    chart, err = call(run_chart, symbol, months)
+
+def show_fundamentals(symbol):
+    data, err = call(run_analysis, symbol)
     if err:
         st.error(err)
-    else:
-        df = pd.DataFrame(chart["data"])
-        fig = go.Figure(go.Candlestick(x=df["date"], open=df["open"], high=df["high"], low=df["low"],
-                                       close=df["close"], name="Price"))
-        fig.add_trace(go.Scatter(x=df["date"], y=df["ma_50"], name="50-day average", line=dict(width=1.5)))
-        fig.add_trace(go.Scatter(x=df["date"], y=df["ma_200"], name="200-day average", line=dict(width=1.5)))
-        fig.update_layout(height=460, margin=dict(l=0, r=0, t=10, b=0), xaxis_rangeslider_visible=False,
-                          yaxis_title="₹", legend=dict(orientation="h", y=1.08))
+        return
+    f = data["fundamentals"]
+    cap = f.get("market_cap_cr")
+    items = [
+        ("Market cap", f"₹{indian(cap)} Cr" if cap else "n/a", "The total value of all the company's shares."),
+        ("Earnings growth, year on year", fmt(f.get("yoy_earnings_growth_pct"), "%"),
+         "How much profit grew compared with the same quarter last year."),
+        ("Revenue growth, year on year", fmt(f.get("yoy_revenue_growth_pct"), "%"),
+         "How much sales grew compared with the same quarter last year."),
+        ("Operating margin", fmt(f.get("operating_margin_pct"), "%"),
+         "Of every ₹100 of sales, this much is left after running costs, before interest and tax."),
+        ("Net margin", fmt(f.get("net_margin_pct"), "%"),
+         "Of every ₹100 of sales, this much finally becomes profit."),
+        ("Return on equity", fmt(f.get("roe_pct"), "%"),
+         "Profit earned on every ₹100 of shareholders' money. Annualised from one quarter, so a rough guide."),
+        ("Debt to equity", fmt(f.get("debt_to_equity")),
+         "Borrowed money compared with the owners' money. Lower means less debt."),
+    ]
+    for start in range(0, len(items), 3):
+        cols = st.columns(3)
+        for col, (title, number, desc) in zip(cols, items[start:start + 3]):
+            col.markdown(card(title, number, "", desc), unsafe_allow_html=True)
+    st.caption("Figures come from the latest quarterly statements on Yahoo Finance and can be incomplete for some companies.")
+
+
+def show_risk(symbol):
+    years = st.slider("Look-back period (years)", 1, 5, 3, key="risk_years")
+    d, err = call(run_risk, symbol, years)
+    if err:
+        st.error(err)
+        return
+    beta_kind = "warn" if d["beta"] > 1.2 else "up" if d["beta"] < 0.8 else "neutral"
+    items = [
+        ("Beta vs Nifty 50", fmt(d["beta"]), d["beta_note"], "neutral" if beta_kind == "neutral" else beta_kind),
+        ("Yearly volatility", fmt(d["annual_volatility_pct"], "%"),
+         f"How much the price swings in a year. The Nifty 50 swung {fmt(d['nifty_annual_volatility_pct'], '%')}.", "neutral"),
+        ("Worst fall", fmt(d["max_drawdown_pct"], "%"),
+         f"The deepest drop from a peak, between {d['max_drawdown_peak_date']} and {d['max_drawdown_trough_date']}.", "neutral"),
+        ("Sharpe ratio", fmt(d["sharpe"]), "Return earned for each unit of risk. Higher is better.", "neutral"),
+    ]
+    cols = st.columns(4)
+    for col, (title, number, desc, kind) in zip(cols, items):
+        col.markdown(card(title, number, "", desc), unsafe_allow_html=True)
+    st.write(d["bad_day_note"])
+
+    rel = {k: v for k, v in d["relative_performance"].items() if v}
+    if rel:
+        labels = {"1m": "1 month", "3m": "3 months", "6m": "6 months", "1y": "1 year"}
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["stock_pct"] for v in rel.values()],
+                             name=d["symbol"].replace(".NS", ""), marker_color=ACCENT))
+        fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["nifty_pct"] for v in rel.values()],
+                             name="Nifty 50", marker_color="#B8C2CC"))
+        fig.update_layout(barmode="group", height=300, margin=dict(l=0, r=0, t=8, b=0), yaxis_title="Return (%)",
+                          plot_bgcolor="#FFFFFF", legend=dict(orientation="h", y=1.12, x=0))
+        fig.update_yaxes(gridcolor="#F0F2F5")
         st.plotly_chart(fig)
+        latest_key, latest = list(rel.items())[-1]
+        gap = latest["outperformance_pts"]
+        st.write(f"Over {labels[latest_key]}, the stock is {abs(gap):.1f} percentage points "
+                 f"{'ahead of' if gap >= 0 else 'behind'} the Nifty 50.")
 
-    st.subheader("Fundamentals")
-    rows = [{"Measure": label, "Value": fmt(f.get(key))} for key, label in FUNDAMENTAL_LABELS.items()]
-    st.dataframe(pd.DataFrame(rows), hide_index=True)
-    st.caption("Figures come from the latest quarterly statements on Yahoo Finance. Return on equity annualises one quarter, so treat it as a rough guide.")
+    atr = d["atr"]
+    if atr:
+        st.markdown("<div class='panel-title' style='margin-top:14px'>Stop-loss guide</div>", unsafe_allow_html=True)
+        cols = st.columns(3)
+        cols[0].markdown(card("Typical daily swing (ATR)", f"₹{atr['atr_14']:,.2f}", "",
+                              f"About {atr['atr_pct_of_price']}% of the price."), unsafe_allow_html=True)
+        cols[1].markdown(card("Stop-loss at 2 × ATR", f"₹{atr['stop_loss_2x_atr']:,.2f}", "",
+                              "Two typical swings below today's price, so ordinary noise is less likely to trigger it."),
+                         unsafe_allow_html=True)
+        cols[2].markdown(card("Distance from price", fmt(atr["stop_distance_pct"], "%"), "",
+                              f"On ₹100 invested, the stop sits about ₹{atr['stop_distance_pct']:.1f} below."),
+                         unsafe_allow_html=True)
 
-
-# ── view 2: backtest ──────────────────────────────────────────────────────
 
 def show_backtest(symbol):
-    st.write("Test a trading rule on past prices. The result shows what your money would have become, and how bumpy the ride was.")
+    st.write("Test a trading rule on past prices to see what your money would have become, and how bumpy the ride was.")
     with st.form("backtest_form"):
         c1, c2, c3 = st.columns(3)
         strategy = c1.selectbox("Rule", list(STRATEGY_LABELS), format_func=STRATEGY_LABELS.get)
@@ -151,8 +568,8 @@ def show_backtest(symbol):
         c4, c5, c6, c7, c8 = st.columns(5)
         cost = c4.number_input("Cost per trade (%)", min_value=0.0, max_value=2.0, value=0.1, step=0.05,
                                help="Brokerage, taxes and slippage together, charged on every buy and sell.")
-        fast = c5.number_input("Fast average (days)", min_value=5, max_value=100, value=50, help="Used by the moving average crossover.")
-        slow = c6.number_input("Slow average (days)", min_value=20, max_value=300, value=200, help="Used by the moving average crossover.")
+        fast = c5.number_input("Fast average (days)", min_value=5, max_value=100, value=50, help="Used by the moving average rule.")
+        slow = c6.number_input("Slow average (days)", min_value=20, max_value=300, value=200, help="Used by the moving average rule.")
         rsi_buy = c7.number_input("Buy below RSI", min_value=5, max_value=50, value=30, help="Used by the RSI rule.")
         rsi_sell = c8.number_input("Sell above RSI", min_value=50, max_value=95, value=70, help="Used by the RSI rule.")
         submitted = st.form_submit_button("Run backtest", type="primary")
@@ -161,45 +578,40 @@ def show_backtest(symbol):
         with st.spinner("Replaying the rule on past prices..."):
             data, err = call(run_backtest, symbol, strategy, years, float(capital), cost,
                              int(fast), int(slow), float(rsi_buy), float(rsi_sell))
-        st.session_state["backtest"] = {"data": data, "err": err}
+        st.session_state["backtest"] = {"symbol": symbol, "data": data, "err": err}
 
     result = st.session_state.get("backtest")
-    if not result:
+    if not result or result["symbol"] != symbol:
         return
     if result["err"]:
         st.error(result["err"])
         return
 
     d = result["data"]
-    st.subheader(f"{d['symbol']}: {STRATEGY_LABELS[d['strategy']]}")
+    st.subheader(f"{symbol}: {STRATEGY_LABELS[d['strategy']]}")
     (st.success if d["beat_buy_and_hold"] else st.info)(d["summary"])
-
     names = [("This rule", d["strategy_stats"]), ("Buy and hold", d["buy_hold_stats"]), ("Nifty 50", d["nifty_stats"])]
-    table = [{
-        "": name,
-        "Final value (₹)": fmt(s["final_value"], digits=0),
-        "Total return (%)": fmt(s["total_return_pct"]),
-        "Yearly return (%)": fmt(s["cagr_pct"]),
-        "Worst fall (%)": fmt(s["max_drawdown_pct"]),
-        "Sharpe ratio": fmt(s["sharpe"]),
-    } for name, s in names if s]
+    table = [{"": n, "Final value (₹)": fmt(s["final_value"], digits=0), "Total return (%)": fmt(s["total_return_pct"]),
+              "Yearly return (%)": fmt(s["cagr_pct"]), "Worst fall (%)": fmt(s["max_drawdown_pct"]),
+              "Sharpe ratio": fmt(s["sharpe"])} for n, s in names if s]
     st.dataframe(pd.DataFrame(table), hide_index=True)
 
     ss = d["strategy_stats"]
-    m = st.columns(4)
-    m[0].metric("Trades", ss["trades"])
-    m[1].metric("Winning trades", fmt(ss["win_rate_pct"], "%", 0), help="Share of completed trades that made money.")
-    m[2].metric("Average trade", fmt(ss["avg_trade_pct"], "%"))
-    m[3].metric("Time invested", fmt(ss["time_invested_pct"], "%", 0), help="Share of days the money was in the stock rather than cash.")
+    cols = st.columns(4)
+    cols[0].markdown(card("Trades", str(ss["trades"]), "", "Number of buys and sells made."), unsafe_allow_html=True)
+    cols[1].markdown(card("Winning trades", fmt(ss["win_rate_pct"], "%", 0), "", "Share of finished trades that made money."), unsafe_allow_html=True)
+    cols[2].markdown(card("Average trade", fmt(ss["avg_trade_pct"], "%"), "", "Typical profit or loss per finished trade."), unsafe_allow_html=True)
+    cols[3].markdown(card("Time invested", fmt(ss["time_invested_pct"], "%", 0), "", "Share of days the money was in the stock, not cash."), unsafe_allow_html=True)
 
     curve = pd.DataFrame(d["equity_curve"])
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=curve["date"], y=curve["strategy"], name="This rule", line=dict(width=2.5)))
-    fig.add_trace(go.Scatter(x=curve["date"], y=curve["buy_hold"], name="Buy and hold", line=dict(width=1.5)))
+    fig.add_trace(go.Scatter(x=curve["date"], y=curve["strategy"], name="This rule", line=dict(width=2.5, color=ACCENT)))
+    fig.add_trace(go.Scatter(x=curve["date"], y=curve["buy_hold"], name="Buy and hold", line=dict(width=1.6, color="#F5A623")))
     if curve["nifty"].notna().any():
-        fig.add_trace(go.Scatter(x=curve["date"], y=curve["nifty"], name="Nifty 50", line=dict(width=1.5, dash="dot")))
-    fig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0), yaxis_title="Value of your money (₹)",
-                      legend=dict(orientation="h", y=1.08))
+        fig.add_trace(go.Scatter(x=curve["date"], y=curve["nifty"], name="Nifty 50", line=dict(width=1.4, dash="dot", color="#8A94A0")))
+    fig.update_layout(height=400, margin=dict(l=0, r=0, t=8, b=0), yaxis_title="Value of your money (₹)",
+                      plot_bgcolor="#FFFFFF", legend=dict(orientation="h", y=1.1, x=0))
+    fig.update_yaxes(gridcolor="#F0F2F5")
     st.plotly_chart(fig)
 
     with st.expander(f"All trades ({len(d['trades'])})"):
@@ -212,16 +624,17 @@ def show_backtest(symbol):
             st.write(f"- {line}")
 
 
-# ── view 3: screener ──────────────────────────────────────────────────────
+# ── screener page ─────────────────────────────────────────────────────────
 
 def show_screener():
+    st.markdown("<div class='panel-title'>Screener</div>", unsafe_allow_html=True)
     st.write("Scan many stocks at once and keep only those that pass every filter you set.")
     with st.form("screen_form"):
         source = st.radio("Stocks to scan", ["Built-in large-cap list", "My own symbols"], horizontal=True)
         own = st.text_area("Your symbols, separated by commas", placeholder="TCS, INFY, WIPRO, HDFCBANK",
-                           help="Only used when 'My own symbols' is selected. Up to 100 symbols.")
+                           help="Only used when 'My own symbols' is selected. Up to 100 symbols.", height=70)
         c1, c2, c3 = st.columns(3)
-        rsi_range = c1.slider("RSI between", 0, 100, (0, 100), help="RSI below 30 is often called oversold; above 70, overbought.")
+        rsi_range = c1.slider("RSI between", 0, 100, (0, 100), help="Below 30 is often called oversold; above 70, overbought.")
         trend = c2.selectbox("Long-term trend", ["Any", "bullish", "bearish"])
         near_high = c3.slider("At least this close to the 52-week high (%)", 0, 100, 0)
         c4, c5, c6 = st.columns(3)
@@ -234,19 +647,18 @@ def show_screener():
         submitted = st.form_submit_button("Scan", type="primary")
 
     if submitted:
-        symbols = tuple(s.strip() for s in own.split(",") if s.strip()) if source == "My own symbols" else ()
+        symbols = tuple(s for s in (normalize_symbol(x) for x in re.split(r"[,\s]+", own)) if s) if source == "My own symbols" else ()
         if source == "My own symbols" and not symbols:
             st.session_state["screen"] = {"data": None, "err": "Type at least one symbol, or switch to the built-in list."}
         else:
             with st.spinner("Scanning stocks. The first scan can take up to a minute..."):
-                data, err = call(
-                    run_screen, symbols,
-                    rsi_range[1] if rsi_range[1] < 100 else None,
-                    rsi_range[0] if rsi_range[0] > 0 else None,
-                    None if trend == "Any" else trend,
-                    near_high if near_high > 0 else None,
-                    adx_min if adx_min > 0 else None,
-                    macd_pos, sort_by, "asc" if order == "Lowest first" else "desc", int(limit))
+                data, err = call(run_screen, symbols,
+                                 rsi_range[1] if rsi_range[1] < 100 else None,
+                                 rsi_range[0] if rsi_range[0] > 0 else None,
+                                 None if trend == "Any" else trend,
+                                 near_high if near_high > 0 else None,
+                                 adx_min if adx_min > 0 else None,
+                                 macd_pos, sort_by, "asc" if order == "Lowest first" else "desc", int(limit))
             st.session_state["screen"] = {"data": data, "err": err}
 
     result = st.session_state.get("screen")
@@ -257,82 +669,63 @@ def show_screener():
         return
 
     d = result["data"]
-    st.write(f"Scanned {d['scanned']} stocks, {d['matched']} passed your filters.")
+    st.write(f"Scanned **{d['scanned']}** stocks, **{d['matched']}** passed your filters. Select a row to open that stock.")
     if d["results"]:
-        df = pd.DataFrame(d["results"]).rename(columns={
+        df = pd.DataFrame(d["results"])
+        df["symbol"] = df["symbol"].str.replace(".NS", "", regex=False)
+        df = df.rename(columns={
             "symbol": "Symbol", "current_price": "Price (₹)", "rsi_14": "RSI", "ma_trend": "Trend",
             "adx_14": "ADX", "pct_of_52w_high": "% of 52-week high", "macd_histogram": "MACD histogram",
             "bollinger_percent_b": "Bollinger %B", "return_1m_pct": "1-month (%)", "return_3m_pct": "3-month (%)",
-            "corporate_action_flag": "Check for split or demerger"})
-        st.dataframe(df, hide_index=True)
+            "corporate_action_flag": "Check split or demerger"})
+        event = st.dataframe(
+            style_changes(df, ["1-month (%)", "3-month (%)"], {"Price (₹)": "{:,.2f}", "1-month (%)": "{:+.2f}", "3-month (%)": "{:+.2f}"}),
+            hide_index=True, on_select="rerun", selection_mode="single-row", key="screen_table")
+        picked = list(event.selection.rows)
+        if picked:
+            sym = df.iloc[picked[0]]["Symbol"]
+            st.button(f"Open {sym}", type="primary", on_click=_open_stock, args=(sym,))
     else:
         st.info("No stock passed every filter. Loosen one or two filters and scan again.")
     if d["failed"]:
         with st.expander(f"{len(d['failed'])} symbols could not be loaded"):
-            st.write(", ".join(d["failed"]))
+            st.write(", ".join(f.replace(".NS", "") for f in d["failed"]))
             st.caption("Usually a renamed ticker, a recent listing with under a year of history, or Yahoo Finance being busy.")
     st.caption("The built-in list is a starting point close to the Nifty 50, not the official index. Edit UNIVERSES in nse_analysis_api.py to change it.")
 
 
-# ── view 4: risk and relative strength ────────────────────────────────────
-
-def show_risk(symbol):
-    years = st.slider("Look-back period (years)", 1, 5, 3)
-    d, err = call(run_risk, symbol, years)
-    if err:
-        st.error(err)
-        return
-
-    row1 = st.columns(4)
-    row1[0].metric("Beta vs Nifty 50", fmt(d["beta"]), help="1.0 means it moves with the market. 1.5 means it tends to move 1.5 times as much.")
-    row1[1].metric("Yearly volatility", fmt(d["annual_volatility_pct"], "%"), help=f"The Nifty 50 was {fmt(d['nifty_annual_volatility_pct'], '%')} over the same period.")
-    row1[2].metric("Worst fall", fmt(d["max_drawdown_pct"], "%"), help=f"From {d['max_drawdown_peak_date']} to {d['max_drawdown_trough_date']}.")
-    row1[3].metric("Sharpe ratio", fmt(d["sharpe"]), help="Return earned per unit of risk. Higher is better.")
-    st.write(d["beta_note"])
-    st.write(d["bad_day_note"])
-
-    st.subheader("Against the Nifty 50")
-    rel = {k: v for k, v in d["relative_performance"].items() if v}
-    if rel:
-        labels = {"1m": "1 month", "3m": "3 months", "6m": "6 months", "1y": "1 year"}
-        fig = go.Figure()
-        fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["stock_pct"] for v in rel.values()], name=d["symbol"]))
-        fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["nifty_pct"] for v in rel.values()], name="Nifty 50"))
-        fig.update_layout(barmode="group", height=340, margin=dict(l=0, r=0, t=10, b=0), yaxis_title="Return (%)",
-                          legend=dict(orientation="h", y=1.1))
-        st.plotly_chart(fig)
-        latest = list(rel.items())[-1]
-        gap = latest[1]["outperformance_pts"]
-        word = "ahead of" if gap >= 0 else "behind"
-        st.write(f"Over {labels[latest[0]]}, the stock is {abs(gap):.1f} percentage points {word} the Nifty 50.")
-
-    atr = d["atr"]
-    if atr:
-        st.subheader("Stop-loss guide")
-        a = st.columns(3)
-        a[0].metric("Typical daily swing (ATR)", f"₹{atr['atr_14']:,.2f}", help=f"{atr['atr_pct_of_price']}% of the price.")
-        a[1].metric("Stop-loss at 2 × ATR", f"₹{atr['stop_loss_2x_atr']:,.2f}")
-        a[2].metric("Distance from price", fmt(atr["stop_distance_pct"], "%"))
-        st.caption("A stop two ATRs below the price sits outside a normal day's wobble, so ordinary noise is less likely to trigger it.")
-
-
 # ── page ──────────────────────────────────────────────────────────────────
 
-st.title("NSE terminal")
-st.caption("Price data comes from Yahoo Finance and can be delayed. This is an educational tool, not investment advice.")
+st.markdown(CSS, unsafe_allow_html=True)
+init_state()
+nse.reset_stale_flag()
 
-view = st.sidebar.radio("View", ["Stock analysis", "Backtest", "Screener", "Risk"])
-if view != "Screener":
-    symbol = st.sidebar.text_input("NSE symbol", value="RELIANCE", help="For example RELIANCE, TCS, HDFCBANK.").strip().upper()
-    if not symbol:
-        st.info("Type an NSE symbol in the sidebar to begin.")
-        st.stop()
+render_topbar()
+banner = st.empty()
 
-if view == "Stock analysis":
-    show_analysis(symbol)
-elif view == "Backtest":
-    show_backtest(symbol)
-elif view == "Screener":
-    show_screener()
+nav_col, refresh_col = st.columns([6, 1.2])
+nav = nav_col.segmented_control("Page", ["Watchlist", "Screener"], key="nav", label_visibility="collapsed") or "Watchlist"
+refresh_col.button("↻ Refresh data", on_click=_refresh, help="Fetch the latest prices from Yahoo Finance.")
+
+if nav == "Watchlist":
+    left, main = st.columns([1.05, 3], gap="large")
+    with left:
+        watchlist_panel()
+    with main:
+        stock_panel(st.session_state.symbol)
 else:
-    show_risk(symbol)
+    show_screener()
+
+status = nse.data_status()
+if status["stale"]:
+    st.session_state["saw_stale"] = status["last_ok"]
+if "saw_stale" in st.session_state:
+    when = st.session_state["saw_stale"]
+    stamp = datetime.fromtimestamp(when, IST).strftime("%H:%M") if when else "earlier"
+    banner.markdown(
+        f"<div class='banner warn'>Yahoo Finance is slow right now, so some figures come from a saved copy "
+        f"(last refreshed around {stamp} IST). Press Refresh data to try again.</div>", unsafe_allow_html=True)
+
+st.markdown("<div class='note' style='margin-top:24px'>Prices come from Yahoo Finance and can be delayed. "
+            "This is an educational tool, not investment advice.</div>", unsafe_allow_html=True)
+sync_url()

@@ -39,6 +39,7 @@ NEW IN THIS VERSION
     /backtest/{symbol}  Replay a trading rule on past prices (MA cross, RSI, MACD, Bollinger)
     /screen             Scan many stocks and keep the ones that pass your filters
     /risk/{symbol}      Beta vs Nifty 50, volatility, worst fall, Sharpe, ATR stop-loss
+    /quotes             Latest price and day change for a list of symbols (used by the watchlist)
 
     Price history is cached for 15 minutes, which keeps Yahoo Finance requests low.
 
@@ -67,14 +68,64 @@ app.add_middleware(
 )
 
 # ── DATA LAYER: cached price history ──────────────────────────────────────
-# Every endpoint used to download 2 years of prices from Yahoo on every call.
-# This cache keeps each download for 15 minutes, so opening a watchlist, a
-# screener and a backtest in a row costs one download per stock, not ten.
-# (It lives in memory, so it resets whenever the host restarts the app.)
+# Yahoo Finance is free but moody: it can be slow, or refuse requests when many
+# people share the same server (which is what happens on Streamlit Cloud).
+# This layer protects the app in four ways:
+#   1. A 15-minute cache, so repeated clicks do not hit Yahoo again.
+#   2. Automatic retries when Yahoo hiccups.
+#   3. If Yahoo still fails, the last saved copy (up to 24 hours old) is shown
+#      and flagged as "stale", instead of the screen going blank.
+#   4. One clear error type (DataUnavailable) so the app can say "Yahoo is busy"
+#      instead of showing a stack trace.
+# The cache lives in memory, so it resets whenever the host restarts the app.
 
 CACHE_TTL_SECONDS = 15 * 60
+STALE_LIMIT_SECONDS = 24 * 60 * 60
 NIFTY_TICKER = "^NSEI"
-_HISTORY_CACHE = {}  # {(ticker, period): (time_fetched, DataFrame)}
+_HISTORY_CACHE = {}      # {(ticker, period): (time_fetched, DataFrame)}
+_REFRESH_MARK = [0.0]    # entries fetched before this moment count as expired
+_DATA_STATUS = {"last_ok": None, "stale": False, "last_error": None}
+
+
+class DataUnavailable(Exception):
+    """Yahoo Finance did not answer, and no saved copy exists."""
+
+
+def data_status():
+    """Snapshot for the UI: when data last loaded fine, and whether saved data was used."""
+    return dict(_DATA_STATUS)
+
+
+def reset_stale_flag():
+    _DATA_STATUS["stale"] = False
+
+
+def expire_cache():
+    """Force fresh downloads on the next request, but keep the old copies
+    as a fallback in case Yahoo is down at that moment."""
+    _REFRESH_MARK[0] = time.time()
+
+
+def _is_fresh(hit, max_age=None):
+    ttl = CACHE_TTL_SECONDS if max_age is None else max_age
+    return bool(hit) and hit[0] > _REFRESH_MARK[0] and time.time() - hit[0] < ttl
+
+
+def _usable_stale(hit):
+    return bool(hit) and time.time() - hit[0] < STALE_LIMIT_SECONDS
+
+
+def _retry(fn, attempts=3, pause=0.7):
+    """Call fn(); if it raises, wait a little and try again."""
+    last = None
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as e:  # network blips, rate limits, parse errors
+            last = e
+            if i < attempts - 1:
+                time.sleep(pause * (i + 1))
+    raise last
 
 
 def _tidy_history(df):
@@ -89,46 +140,72 @@ def _tidy_history(df):
     return df
 
 
-def get_history(ticker, period="2y"):
-    """Daily prices for one ticker, from the cache when fresh enough."""
+def get_history(ticker, period="2y", max_age=None):
+    """Daily prices for one ticker: fresh cache, else Yahoo, else a saved copy.
+    Returns an empty DataFrame for an unknown symbol; raises DataUnavailable
+    when Yahoo fails and nothing is saved."""
     key = (ticker, period)
     hit = _HISTORY_CACHE.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL_SECONDS:
+    if _is_fresh(hit, max_age):
         return hit[1].copy()
-    df = _tidy_history(yf.Ticker(ticker).history(period=period, auto_adjust=True))
+    try:
+        raw = _retry(lambda: yf.Ticker(ticker).history(period=period, auto_adjust=True))
+    except Exception as e:
+        _DATA_STATUS["last_error"] = str(e)
+        if _usable_stale(hit):
+            _DATA_STATUS["stale"] = True
+            return hit[1].copy()
+        raise DataUnavailable("Yahoo Finance is not responding right now. Please try again in a minute.") from e
+    df = _tidy_history(raw)
     if not df.empty:
         _HISTORY_CACHE[key] = (time.time(), df)
+        _DATA_STATUS["last_ok"] = time.time()
     return df.copy()
 
 
-def get_history_batch(tickers, period="2y"):
+def get_history_batch(tickers, period="2y", max_age=None):
     """Prices for many tickers using ONE Yahoo request for everything not
-    already cached. Returns {ticker: DataFrame}; a failed ticker maps to an
-    empty DataFrame instead of raising."""
+    already cached. Returns {ticker: DataFrame}; a ticker that fails maps to
+    its saved copy if there is one, otherwise to an empty DataFrame."""
     result, missing = {}, []
     for t in tickers:
         hit = _HISTORY_CACHE.get((t, period))
-        if hit and time.time() - hit[0] < CACHE_TTL_SECONDS:
+        if _is_fresh(hit, max_age):
             result[t] = hit[1].copy()
         else:
             missing.append(t)
 
     if len(missing) == 1:
-        result[missing[0]] = get_history(missing[0], period)
-    elif missing:
         try:
-            raw = yf.download(missing, period=period, auto_adjust=True,
-                              group_by="ticker", threads=True, progress=False)
-        except Exception:
-            raw = None
+            result[missing[0]] = get_history(missing[0], period, max_age)
+        except DataUnavailable:
+            result[missing[0]] = pd.DataFrame()
+    elif missing:
+        raw = None
+        try:
+            raw = _retry(lambda: yf.download(missing, period=period, auto_adjust=True,
+                                             group_by="ticker", threads=True, progress=False))
+        except Exception as e:
+            _DATA_STATUS["last_error"] = str(e)
+        got_any = False
         for t in missing:
-            try:
-                df = _tidy_history(raw[t])
-            except Exception:
-                df = pd.DataFrame()
+            df = pd.DataFrame()
+            if raw is not None:
+                try:
+                    df = _tidy_history(raw[t])
+                except Exception:
+                    df = pd.DataFrame()
             if not df.empty:
                 _HISTORY_CACHE[(t, period)] = (time.time(), df)
+                got_any = True
+            else:
+                hit = _HISTORY_CACHE.get((t, period))
+                if _usable_stale(hit):
+                    df = hit[1].copy()
+                    _DATA_STATUS["stale"] = True
             result[t] = df
+        if got_any:
+            _DATA_STATUS["last_ok"] = time.time()
     return result
 
 
@@ -505,6 +582,8 @@ def _http_error(e):
         return HTTPException(status_code=404, detail=str(e))
     if isinstance(e, AnalysisInputError):
         return HTTPException(status_code=400, detail=str(e))
+    if isinstance(e, DataUnavailable):
+        return HTTPException(status_code=503, detail=str(e))
     return HTTPException(status_code=500, detail=f"Unexpected error: {e}")
 
 
@@ -810,6 +889,10 @@ def compute_screen(symbols=None, universe="large_caps", rsi_lt=None, rsi_gt=None
             continue
         rows.append(row)
 
+    if not rows and failed:
+        raise DataNotFound("None of those symbols could be loaded. Check the spelling, "
+                           "or try again in a minute if Yahoo Finance is busy.")
+
     def passes(r):
         if rsi_lt is not None and (r["rsi_14"] is None or r["rsi_14"] >= rsi_lt):
             return False
@@ -956,5 +1039,46 @@ def risk(symbol: str, years: int = 3, risk_free_pct: float = 6.5):
     """
     try:
         return compute_risk(symbol, years, risk_free_pct)
+    except Exception as e:
+        raise _http_error(e)
+
+
+# ── QUOTES: latest price and day change (powers the watchlist) ─────────────
+
+def compute_quotes(symbols, max_age=120):
+    """Last price and change versus the previous close, for many symbols in one Yahoo call.
+    Prices can be delayed. A symbol that fails comes back with ok=False instead of raising."""
+    tickers = list(dict.fromkeys(_to_ticker(s) for s in symbols if s and s.strip()))
+    histories = get_history_batch(tickers, "1mo", max_age=max_age)
+    out = []
+    for t in tickers:
+        df = histories.get(t)
+        label = t[:-3] if t.endswith(".NS") else t
+        if df is None or len(df) < 2:
+            out.append({"symbol": label, "ticker": t, "ok": False})
+            continue
+        last, prev = df.iloc[-1], df.iloc[-2]
+        price, prev_close = float(last["Close"]), float(prev["Close"])
+        vol = last["Volume"] if "Volume" in df.columns else None
+        out.append({
+            "symbol": label, "ticker": t, "ok": True,
+            "price": safe_round(price), "prev_close": safe_round(prev_close),
+            "change": safe_round(price - prev_close),
+            "change_pct": safe_round((price / prev_close - 1) * 100),
+            "open": safe_round(last["Open"]), "high": safe_round(last["High"]), "low": safe_round(last["Low"]),
+            "volume": int(vol) if vol is not None and pd.notna(vol) else None,
+            "as_of": str(df.index[-1].date()),
+        })
+    return out
+
+
+@app.get("/quotes")
+def quotes(symbols: str):
+    """
+    Latest price and day change for several symbols.
+    Example: /quotes?symbols=TCS,INFY,RELIANCE
+    """
+    try:
+        return {"quotes": compute_quotes([s for s in symbols.split(",") if s.strip()])}
     except Exception as e:
         raise _http_error(e)

@@ -30,7 +30,11 @@ import nse_analysis_api as nse
 
 st.set_page_config(page_title="NSE terminal", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 
-GAIN, LOSS, ACCENT, MUTED, LINE = "#00A878", "#E5484D", "#387ED1", "#6B7683", "#E6E9ED"
+# Dark palette: deep navy background, bright green/red for price moves, blue-to-violet accent
+BG, PANEL, CARD, LINE, GRID = "#0B0F17", "#121826", "#161E30", "#252F45", "#1E2740"
+TEXT, MUTED = "#E6EAF2", "#8B95A7"
+GAIN, LOSS, AMBER = "#26D07C", "#FF5C6C", "#F5B14C"
+ACCENT, ACCENT2 = "#5B8DEF", "#8B6CFF"
 IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving, so a fixed offset is exact
 
 DEFAULT_WATCHLIST = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "ITC"]
@@ -59,7 +63,13 @@ SORT_LABELS = {
 
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+.stApp {
+    background:
+        radial-gradient(900px 480px at 6% -8%, rgba(91,141,239,0.18), transparent 60%),
+        radial-gradient(800px 440px at 100% 0%, rgba(139,108,255,0.14), transparent 60%),
+        __BG__;
+}
 .stApp, .stMarkdown, .stButton button, input, textarea, [data-baseweb="select"] {
     font-family: 'Inter', -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
@@ -67,51 +77,74 @@ footer, #MainMenu {visibility: hidden;}
 header[data-testid="stHeader"] {background: transparent;}
 .block-container {padding-top: 2.6rem; padding-bottom: 3rem; max-width: 1400px;}
 
-.topbar {display:flex; align-items:center; gap:28px; padding:10px 16px; border:1px solid __LINE__;
-         border-radius:10px; background:#fff; margin-bottom:10px; flex-wrap:wrap;}
-.brand {font-weight:700; font-size:18px; letter-spacing:-0.01em; color:#1B2430;}
-.brand span {color:__ACCENT__; font-weight:600;}
-.indices {display:flex; gap:24px; flex:1; flex-wrap:wrap;}
-.idx {display:flex; gap:8px; align-items:baseline; font-size:13px;}
+.topbar {display:flex; align-items:center; gap:26px; padding:12px 18px; border:1px solid __LINE__; border-radius:14px;
+         background: linear-gradient(135deg, rgba(91,141,239,0.12), rgba(139,108,255,0.07) 55%, rgba(255,255,255,0.01)), __PANEL__;
+         margin-bottom:12px; flex-wrap:wrap; box-shadow:0 8px 28px rgba(0,0,0,0.35);}
+.brand {font-weight:800; font-size:19px; letter-spacing:-0.02em; color:__TEXT__;}
+.brand span {background:linear-gradient(90deg, __ACCENT__, __ACCENT2__); -webkit-background-clip:text;
+             background-clip:text; color:transparent; font-weight:700;}
+.indices {display:flex; gap:12px; flex:1; flex-wrap:wrap;}
+.idx {display:flex; gap:9px; align-items:baseline; font-size:13px; padding:6px 12px; border-radius:10px;
+      background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.06);}
 .idx-name {color:__MUTED__; font-weight:500;}
-.idx-val {font-weight:600; font-variant-numeric:tabular-nums; color:#1B2430;}
+.idx-val {font-weight:600; font-variant-numeric:tabular-nums; color:__TEXT__;}
 .up {color:__GAIN__;} .down {color:__LOSS__;} .flat {color:__MUTED__;}
 .chg {font-weight:600; font-variant-numeric:tabular-nums;}
-.mkt {font-size:12px; font-weight:600; padding:4px 11px; border-radius:999px; border:1px solid __LINE__;
-      color:__MUTED__; display:flex; align-items:center; gap:6px; white-space:nowrap;}
+.mkt {font-size:12px; font-weight:600; padding:5px 12px; border-radius:999px; border:1px solid __LINE__;
+      color:__MUTED__; display:flex; align-items:center; gap:7px; white-space:nowrap; background:rgba(255,255,255,0.03);}
 .mkt .dot {width:7px; height:7px; border-radius:50%; background:__MUTED__;}
-.mkt.open {color:#007A5A; border-color:#BFEBDD; background:#F1FBF7;}
-.mkt.open .dot {background:__GAIN__;}
+.mkt.open {color:__GAIN__; border-color:rgba(38,208,124,0.4); background:rgba(38,208,124,0.10);}
+.mkt.open .dot {background:__GAIN__; animation:pulse 1.8s infinite;}
+@keyframes pulse {0%{box-shadow:0 0 0 0 rgba(38,208,124,0.55);} 70%{box-shadow:0 0 0 7px rgba(38,208,124,0);} 100%{box-shadow:0 0 0 0 rgba(38,208,124,0);}}
 
-.panel-title {font-size:13px; font-weight:600; color:__MUTED__; text-transform:uppercase;
-              letter-spacing:.06em; margin:2px 0 6px;}
-.stock-head .sym {font-size:27px; font-weight:700; letter-spacing:-0.02em; color:#1B2430;}
+.panel-title {font-size:12px; font-weight:700; color:__MUTED__; text-transform:uppercase; letter-spacing:.08em; margin:2px 0 8px;}
+.panel-title::before {content:''; display:inline-block; width:3px; height:12px; border-radius:2px; margin-right:8px;
+                      background:linear-gradient(__ACCENT__, __ACCENT2__); vertical-align:-1px;}
+.stock-head .sym {font-size:28px; font-weight:800; letter-spacing:-0.02em; color:__TEXT__;}
 .stock-head .exch {font-size:11px; font-weight:600; color:__MUTED__; border:1px solid __LINE__;
-                   border-radius:4px; padding:1px 6px; margin-left:8px; vertical-align:middle;}
-.stock-head .px {font-size:31px; font-weight:600; font-variant-numeric:tabular-nums; margin-top:2px; color:#1B2430;}
-.stock-head .px .chg {font-size:16px; margin-left:10px;}
-.stock-head .sub {font-size:12px; color:__MUTED__; margin-top:2px;}
+                   border-radius:5px; padding:1px 7px; margin-left:9px; vertical-align:middle;}
+.stock-head .px {font-size:34px; font-weight:700; font-variant-numeric:tabular-nums; margin-top:2px; color:__TEXT__;}
+.stock-head .px .chg {font-size:15px; margin-left:12px; padding:4px 11px; border-radius:9px; vertical-align:middle;}
+.stock-head .px .chg.up {background:rgba(38,208,124,0.14);}
+.stock-head .px .chg.down {background:rgba(255,92,108,0.14);}
+.stock-head .sub {font-size:12px; color:__MUTED__; margin-top:4px;}
 
-.kpis {display:grid; grid-template-columns:repeat(auto-fit,minmax(112px,1fr)); gap:10px; margin:12px 0 8px;}
-.kpi {border:1px solid __LINE__; border-radius:8px; padding:8px 12px; background:#fff;}
-.kpi .l {font-size:11px; color:__MUTED__; font-weight:500; text-transform:uppercase; letter-spacing:.04em;}
-.kpi .v {font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; margin-top:2px; color:#1B2430;}
+.kpis {display:grid; grid-template-columns:repeat(auto-fit,minmax(112px,1fr)); gap:10px; margin:14px 0 10px;}
+.kpi {border:1px solid __LINE__; border-radius:12px; padding:9px 13px; background:linear-gradient(180deg, __CARD__, __PANEL__);}
+.kpi .l {font-size:11px; color:__MUTED__; font-weight:500; text-transform:uppercase; letter-spacing:.05em;}
+.kpi .v {font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; margin-top:3px; color:__TEXT__;}
 
-.card {border:1px solid __LINE__; border-radius:10px; padding:14px 16px; background:#fff; margin-bottom:12px; min-height:128px;}
+.card {border:1px solid __LINE__; border-radius:14px; padding:15px 17px; margin-bottom:12px; min-height:128px;
+       background:linear-gradient(180deg, __CARD__, __PANEL__); box-shadow:0 4px 18px rgba(0,0,0,0.25);
+       transition:border-color .15s, transform .15s;}
+.card:hover {border-color:rgba(91,141,239,0.55); transform:translateY(-1px);}
 .card .t {font-size:12px; color:__MUTED__; font-weight:500;}
-.card .n {font-size:22px; font-weight:600; margin:4px 0 6px; font-variant-numeric:tabular-nums; color:#1B2430;}
-.card .d {font-size:12px; color:__MUTED__; margin-top:8px; line-height:1.45;}
-.pill {display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:999px;}
-.pill.up {background:#E6F7F1; color:#007A5A;} .pill.down {background:#FDECEC; color:#C23136;}
-.pill.warn {background:#FFF4E0; color:#A66300;} .pill.neutral {background:#EEF1F4; color:#4B5563;}
-.summary {font-size:14px; margin:4px 0 12px; color:#1B2430;}
+.card .n {font-size:23px; font-weight:700; margin:5px 0 7px; font-variant-numeric:tabular-nums; color:__TEXT__;}
+.card .d {font-size:12px; color:__MUTED__; margin-top:9px; line-height:1.5;}
+.pill {display:inline-block; font-size:12px; font-weight:600; padding:3px 10px; border-radius:999px;}
+.pill.up {background:rgba(38,208,124,0.15); color:#3EE08F;}
+.pill.down {background:rgba(255,92,108,0.15); color:#FF7A88;}
+.pill.warn {background:rgba(245,177,76,0.15); color:__AMBER__;}
+.pill.neutral {background:rgba(139,149,167,0.16); color:#B4BDCC;}
+.summary {font-size:14px; margin:4px 0 14px; color:__TEXT__;}
 .note {font-size:12px; color:__MUTED__;}
-.banner {border-radius:8px; padding:9px 13px; font-size:13px; margin:0 0 12px;}
-.banner.warn {background:#FFF4E0; color:#7A4B00; border:1px solid #F5D9A8;}
-.stButton > button {border-radius:8px; font-weight:600;}
+.banner {border-radius:10px; padding:10px 14px; font-size:13px; margin:0 0 12px;}
+.banner.warn {background:rgba(245,177,76,0.10); color:#F5C97A; border:1px solid rgba(245,177,76,0.35);}
+
+.stButton > button, [data-testid="stFormSubmitButton"] > button {
+    border-radius:10px; font-weight:600; border:1px solid __LINE__; background:__CARD__; color:__TEXT__; transition:all .15s;}
+.stButton > button:hover, [data-testid="stFormSubmitButton"] > button:hover {
+    border-color:__ACCENT__; box-shadow:0 0 0 3px rgba(91,141,239,0.20); color:#fff;}
+.stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] > button[kind="primary"],
+button[data-testid="stBaseButton-primary"], button[data-testid="stBaseButton-primaryFormSubmit"] {
+    background:linear-gradient(135deg, __ACCENT__, __ACCENT2__); border:none; color:#fff;}
+[data-testid="stDataFrame"] {border:1px solid __LINE__; border-radius:12px; overflow:hidden;}
+[data-testid="stExpander"] {border:1px solid __LINE__; border-radius:12px; background:__PANEL__;}
+[data-testid="stForm"] {border:1px solid __LINE__; border-radius:14px; background:rgba(18,24,38,0.6);}
 </style>
 """
-for _k, _v in {"__LINE__": LINE, "__ACCENT__": ACCENT, "__MUTED__": MUTED, "__GAIN__": GAIN, "__LOSS__": LOSS}.items():
+for _k, _v in {"__BG__": BG, "__PANEL__": PANEL, "__CARD__": CARD, "__LINE__": LINE, "__TEXT__": TEXT, "__MUTED__": MUTED,
+               "__GAIN__": GAIN, "__LOSS__": LOSS, "__AMBER__": AMBER, "__ACCENT__": ACCENT, "__ACCENT2__": ACCENT2}.items():
     CSS = CSS.replace(_k, _v)
 
 
@@ -339,20 +372,38 @@ def watchlist_panel():
 
 # ── stock panel ───────────────────────────────────────────────────────────
 
+def polish(fig, height, legend_y=1.08):
+    """Dark, transparent chart styling shared by every chart."""
+    fig.update_layout(template="plotly_dark", height=height, margin=dict(l=0, r=0, t=8, b=0),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(color=MUTED, family="Inter, sans-serif"),
+                      legend=dict(orientation="h", y=legend_y, x=0, font=dict(color=TEXT)),
+                      hoverlabel=dict(bgcolor=CARD, bordercolor=LINE, font=dict(color=TEXT)))
+    fig.update_xaxes(gridcolor=GRID, zerolinecolor=GRID, linecolor=LINE)
+    fig.update_yaxes(gridcolor=GRID, zerolinecolor=GRID)
+    return fig
+
+
 def build_chart(hist, n, kind, show_ma):
     close = hist["Close"]
     view = hist.tail(n)
     went_up = view["Close"].iloc[-1] >= view["Close"].iloc[0]
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.03)
+    y_range = None
     if kind == "Candles":
         fig.add_trace(go.Candlestick(x=view.index, open=view["Open"], high=view["High"], low=view["Low"],
                                      close=view["Close"], increasing_line_color=GAIN, decreasing_line_color=LOSS,
                                      name="Price"), row=1, col=1)
     else:
-        fig.add_trace(go.Scatter(x=view.index, y=view["Close"], mode="lines", name="Price",
-                                 line=dict(color=GAIN if went_up else LOSS, width=2.2)), row=1, col=1)
+        floor = float(view["Close"].min()) * 0.985
+        y_range = [floor, float(view["Close"].max()) * 1.01]
+        fig.add_trace(go.Scatter(x=view.index, y=[floor] * len(view), mode="lines", line=dict(width=0),
+                                 hoverinfo="skip", showlegend=False), row=1, col=1)
+        fig.add_trace(go.Scatter(x=view.index, y=view["Close"], mode="lines", name="Price", fill="tonexty",
+                                 fillcolor="rgba(38,208,124,0.14)" if went_up else "rgba(255,92,108,0.14)",
+                                 line=dict(color=GAIN if went_up else LOSS, width=2.4)), row=1, col=1)
     if show_ma:
-        for window, color in ((50, "#F5A623"), (200, ACCENT)):
+        for window, color in ((50, AMBER), (200, ACCENT2)):
             ma = close.rolling(window).mean().loc[view.index]
             fig.add_trace(go.Scatter(x=view.index, y=ma, mode="lines", name=f"{window}-day average",
                                      line=dict(color=color, width=1.4)), row=1, col=1)
@@ -360,11 +411,13 @@ def build_chart(hist, n, kind, show_ma):
         colors = [GAIN if c >= o else LOSS for c, o in zip(view["Close"], view["Open"])]
         fig.add_trace(go.Bar(x=view.index, y=view["Volume"], marker_color=colors, opacity=0.45,
                              name="Volume", showlegend=False), row=2, col=1)
+    polish(fig, 450)
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], showgrid=False, rangeslider_visible=False)
-    fig.update_yaxes(gridcolor="#F0F2F5", row=1, col=1, tickprefix="₹")
+    fig.update_yaxes(tickprefix="₹", row=1, col=1)
+    if y_range:
+        fig.update_yaxes(range=y_range, row=1, col=1)
     fig.update_yaxes(showgrid=False, row=2, col=1, showticklabels=False)
-    fig.update_layout(height=450, margin=dict(l=0, r=0, t=8, b=0), plot_bgcolor="#FFFFFF", paper_bgcolor="#FFFFFF",
-                      hovermode="x unified", legend=dict(orientation="h", y=1.07, x=0), font=dict(color="#1B2430"))
+    fig.update_layout(hovermode="x unified")
     return fig
 
 
@@ -534,10 +587,9 @@ def show_risk(symbol):
         fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["stock_pct"] for v in rel.values()],
                              name=d["symbol"].replace(".NS", ""), marker_color=ACCENT))
         fig.add_trace(go.Bar(x=[labels[k] for k in rel], y=[v["nifty_pct"] for v in rel.values()],
-                             name="Nifty 50", marker_color="#B8C2CC"))
-        fig.update_layout(barmode="group", height=300, margin=dict(l=0, r=0, t=8, b=0), yaxis_title="Return (%)",
-                          plot_bgcolor="#FFFFFF", legend=dict(orientation="h", y=1.12, x=0))
-        fig.update_yaxes(gridcolor="#F0F2F5")
+                             name="Nifty 50", marker_color="#4A5670"))
+        polish(fig, 300, legend_y=1.12)
+        fig.update_layout(barmode="group", yaxis_title="Return (%)")
         st.plotly_chart(fig)
         latest_key, latest = list(rel.items())[-1]
         gap = latest["outperformance_pts"]
@@ -605,13 +657,12 @@ def show_backtest(symbol):
 
     curve = pd.DataFrame(d["equity_curve"])
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=curve["date"], y=curve["strategy"], name="This rule", line=dict(width=2.5, color=ACCENT)))
-    fig.add_trace(go.Scatter(x=curve["date"], y=curve["buy_hold"], name="Buy and hold", line=dict(width=1.6, color="#F5A623")))
+    fig.add_trace(go.Scatter(x=curve["date"], y=curve["strategy"], name="This rule", line=dict(width=2.6, color=GAIN)))
+    fig.add_trace(go.Scatter(x=curve["date"], y=curve["buy_hold"], name="Buy and hold", line=dict(width=1.6, color=AMBER)))
     if curve["nifty"].notna().any():
-        fig.add_trace(go.Scatter(x=curve["date"], y=curve["nifty"], name="Nifty 50", line=dict(width=1.4, dash="dot", color="#8A94A0")))
-    fig.update_layout(height=400, margin=dict(l=0, r=0, t=8, b=0), yaxis_title="Value of your money (₹)",
-                      plot_bgcolor="#FFFFFF", legend=dict(orientation="h", y=1.1, x=0))
-    fig.update_yaxes(gridcolor="#F0F2F5")
+        fig.add_trace(go.Scatter(x=curve["date"], y=curve["nifty"], name="Nifty 50", line=dict(width=1.4, dash="dot", color=MUTED)))
+    polish(fig, 400, legend_y=1.1)
+    fig.update_layout(yaxis_title="Value of your money (₹)")
     st.plotly_chart(fig)
 
     with st.expander(f"All trades ({len(d['trades'])})"):
